@@ -1,7 +1,9 @@
-// Mi Mapa — web app con OpenStreetMap, rutas y navegación por voz
+// Mi Mapa — web app con OpenStreetMap, rutas, navegación por voz y mapas offline
 'use strict';
 
 const TILE_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+const TILE_CACHE = 'mimapa-tiles-v1';
+const OVERPASS = 'https://overpass-api.de/api/interpreter';
 const ROUTERS = {
   car:  'https://routing.openstreetmap.de/routed-car/route/v1/driving/',
   bike: 'https://routing.openstreetmap.de/routed-bike/route/v1/driving/',
@@ -13,8 +15,29 @@ const AVISOS = {
   bike: { lejos: 150, cerca: 30, llegada: 20 },
   foot: { lejos: 80,  cerca: 15, llegada: 15 },
 };
-const DESVIO_M = 50;       // metros fuera de la ruta para recalcular
-const MAX_TILES = 2500;    // límite de descarga offline (política de uso de OSM)
+const DESVIO_M = 50;            // metros fuera de la ruta para recalcular
+const MAX_TILES_RUTA = 2500;    // límites de descarga (política de uso de OSM)
+const MAX_TILES_ZONA = 3000;
+
+// Categorías de "lugares cercanos"
+const CATS = [
+  { k: 'nafta',    ico: '⛽', txt: 'Nafta',      ov: 'nwr["amenity"="fuel"]',                              m: t => t.amenity === 'fuel' },
+  { k: 'farmacia', ico: '💊', txt: 'Farmacia',   ov: 'nwr["amenity"="pharmacy"]',                          m: t => t.amenity === 'pharmacy' },
+  { k: 'comida',   ico: '🍔', txt: 'Comida',     ov: 'nwr["amenity"~"^(restaurant|fast_food|cafe)$"]',      m: t => /^(restaurant|fast_food|cafe)$/.test(t.amenity || '') },
+  { k: 'cajero',   ico: '🏧', txt: 'Cajero',     ov: 'nwr["amenity"~"^(atm|bank)$"]',                       m: t => /^(atm|bank)$/.test(t.amenity || '') },
+  { k: 'super',    ico: '🛒', txt: 'Súper',      ov: 'nwr["shop"~"^(supermarket|convenience)$"]',           m: t => /^(supermarket|convenience)$/.test(t.shop || '') },
+  { k: 'salud',    ico: '🏥', txt: 'Hospital',   ov: 'nwr["amenity"~"^(hospital|clinic)$"]',                m: t => /^(hospital|clinic)$/.test(t.amenity || '') },
+  { k: 'estac',    ico: '🅿️', txt: 'Estacionar', ov: 'nwr["amenity"="parking"]',                           m: t => t.amenity === 'parking' },
+  { k: 'hotel',    ico: '🏨', txt: 'Hotel',      ov: 'nwr["tourism"~"^(hotel|hostel|motel|guest_house)$"]', m: t => /^(hotel|hostel|motel|guest_house)$/.test(t.tourism || '') },
+];
+const TIPOS = {
+  fuel: 'Estación de servicio', pharmacy: 'Farmacia', restaurant: 'Restaurante', fast_food: 'Comida rápida', cafe: 'Café',
+  atm: 'Cajero', bank: 'Banco', supermarket: 'Supermercado', convenience: 'Almacén', hospital: 'Hospital', clinic: 'Clínica',
+  parking: 'Estacionamiento', hotel: 'Hotel', hostel: 'Hostel', motel: 'Motel', guest_house: 'Hospedaje', school: 'Escuela',
+  police: 'Policía', park: 'Plaza / parque', bar: 'Bar', pub: 'Bar', bakery: 'Panadería', hardware: 'Ferretería',
+  place_of_worship: 'Templo', townhall: 'Municipalidad', bus_station: 'Terminal', university: 'Universidad',
+  museum: 'Museo', ice_cream: 'Heladería', kiosk: 'Kiosco', butcher: 'Carnicería', car_repair: 'Taller mecánico',
+};
 
 // ---------- Estado ----------
 let modo = localStorage.getItem('modo') || 'car';
@@ -30,6 +53,7 @@ let vozOn = localStorage.getItem('voz') !== '0';
 let seguir = true;
 let wakeLock = null;
 let recalculando = false;
+let descargando = false;
 
 // ---------- Mapa ----------
 const map = L.map('map', { zoomControl: false }).setView([-34.6037, -58.3816], 13);
@@ -40,10 +64,13 @@ L.tileLayer(TILE_URL, {
 
 const yoMarker = L.marker([0, 0], { icon: L.divIcon({ className: '', html: '<div class="yo"></div>', iconSize: [24, 24] }) });
 const precCirc = L.circle([0, 0], { radius: 1, weight: 1, fillOpacity: .1 });
+const capaResultados = L.layerGroup().addTo(map);
+let capaZonas = null;
 let destMarker = null;
 let lineaRuta = null;
 
 map.on('dragstart', () => { seguir = false; });
+map.on('click', () => { if (!navegando) cerrarResultados(); });
 
 // ---------- Utilidades ----------
 const $ = (id) => document.getElementById(id);
@@ -53,6 +80,8 @@ function toast(msg, ms = 2500) {
 }
 function fmtDist(m) { return m >= 1000 ? (m / 1000).toFixed(m >= 10000 ? 0 : 1) + ' km' : (Math.round(m / 10) * 10) + ' m'; }
 function fmtTiempo(s) { const h = Math.floor(s / 3600), m = Math.round((s % 3600) / 60); return h ? `${h} h ${m} min` : `${m} min`; }
+function fmtMB(b) { return b >= 1e9 ? (b / 1e9).toFixed(1) + ' GB' : (b / 1e6).toFixed(1) + ' MB'; }
+function norm(s) { return (s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase(); }
 function dist(a, b) { // metros, a y b = [lat,lng]
   const R = 6371000, r = Math.PI / 180;
   const dLat = (b[0] - a[0]) * r, dLng = (b[1] - a[1]) * r;
@@ -72,6 +101,7 @@ function distARuta(p) {
   for (let i = 0; i < c.length - 1; i++) min = Math.min(min, distASegmento(p, c[i], c[i + 1]));
   return min;
 }
+function refPos() { const c = miPos || map.getCenter(); return [c.lat, c.lng]; }
 
 // ---------- Voz ----------
 function hablar(txt) {
@@ -136,34 +166,217 @@ $('btnUbicar').onclick = () => {
   if (miPos) map.setView(miPos, Math.max(map.getZoom(), 16)); else toast('Buscando tu ubicación…');
 };
 
-// ---------- Búsqueda (Nominatim) ----------
+// ---------- Base de datos local (IndexedDB) ----------
+const dbP = new Promise((res, rej) => {
+  const r = indexedDB.open('mimapa', 1);
+  r.onupgradeneeded = () => {
+    const db = r.result;
+    db.createObjectStore('zonas', { keyPath: 'id' });
+    db.createObjectStore('lugares', { autoIncrement: true }).createIndex('zona', 'z');
+  };
+  r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+});
+const req2p = (r) => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+async function dbGetAll(store) { const db = await dbP; return req2p(db.transaction(store).objectStore(store).getAll()); }
+async function dbPut(store, v) { const db = await dbP; return req2p(db.transaction(store, 'readwrite').objectStore(store).put(v)); }
+async function dbAddMany(store, vals) {
+  const db = await dbP;
+  return new Promise((res, rej) => {
+    const t = db.transaction(store, 'readwrite'), s = t.objectStore(store);
+    vals.forEach(v => s.add(v)); t.oncomplete = res; t.onerror = () => rej(t.error);
+  });
+}
+async function dbBorrarZona(id) {
+  const db = await dbP;
+  return new Promise((res, rej) => {
+    const t = db.transaction(['zonas', 'lugares'], 'readwrite'), lug = t.objectStore('lugares');
+    t.objectStore('zonas').delete(id);
+    const c = lug.index('zona').openKeyCursor(IDBKeyRange.only(id));
+    c.onsuccess = () => { const cur = c.result; if (cur) { lug.delete(cur.primaryKey); cur.continue(); } };
+    t.oncomplete = res; t.onerror = () => rej(t.error);
+  });
+}
+async function dbBorrarTodo() {
+  const db = await dbP;
+  return new Promise((res, rej) => {
+    const t = db.transaction(['zonas', 'lugares'], 'readwrite');
+    t.objectStore('zonas').clear(); t.objectStore('lugares').clear();
+    t.oncomplete = res; t.onerror = () => rej(t.error);
+  });
+}
+let lugaresCache = null;
+async function lugaresLocales() { if (!lugaresCache) lugaresCache = await dbGetAll('lugares'); return lugaresCache; }
+
+// ---------- Favoritos e historial ----------
+const leer = (k) => { try { return JSON.parse(localStorage.getItem(k)) || []; } catch (e) { return []; } };
+const guardar = (k, v) => localStorage.setItem(k, JSON.stringify(v));
+const cerca = (a, b) => dist([a.lat, a.lng], [b.lat, b.lng]) < 30;
+
+function agregarReciente(nombre, ll) {
+  const r = leer('recientes').filter(x => !cerca(x, ll));
+  r.unshift({ nombre, lat: ll.lat, lng: ll.lng });
+  guardar('recientes', r.slice(0, 15));
+}
+function esFavorito(ll) { return leer('favoritos').some(f => cerca(f, ll)); }
+function actualizarEstrella() { $('btnFav').textContent = destino && esFavorito(destino.latlng) ? '★' : '☆'; }
+$('btnFav').onclick = () => {
+  if (!destino) return;
+  let favs = leer('favoritos');
+  if (esFavorito(destino.latlng)) {
+    favs = favs.filter(f => !cerca(f, destino.latlng)); toast('Quitado de favoritos');
+  } else {
+    const nombre = prompt('Nombre del favorito (ej: Casa, Trabajo):', destino.nombre);
+    if (!nombre) return;
+    favs.push({ nombre, lat: destino.latlng.lat, lng: destino.latlng.lng }); toast('Guardado en favoritos ⭐');
+  }
+  guardar('favoritos', favs); actualizarEstrella();
+};
+
+// ---------- Lista de resultados ----------
+function cerrarResultados() { $('resultados').innerHTML = ''; capaResultados.clearLayers(); }
+function titulo(txt) { const d = document.createElement('div'); d.className = 'titulo'; d.textContent = txt; $('resultados').appendChild(d); }
+function mensaje(txt) { const d = document.createElement('div'); d.textContent = txt; $('resultados').appendChild(d); }
+function item(nombre, sub, lat, lng, onBorrar) {
+  const d = document.createElement('div'); d.className = 'item';
+  const a = document.createElement('span'); a.textContent = nombre; d.appendChild(a);
+  const b = document.createElement('small'); b.textContent = sub || ''; d.appendChild(b);
+  if (onBorrar) {
+    const x = document.createElement('span'); x.className = 'borrar'; x.textContent = '✕';
+    x.onclick = (e) => { e.stopPropagation(); onBorrar(); }; d.appendChild(x);
+  }
+  d.onclick = () => { cerrarResultados(); $('q').blur(); ponerDestino(L.latLng(lat, lng), nombre.replace(/^(⭐|🕘) /, '')); };
+  $('resultados').appendChild(d);
+}
+function subDist(lat, lng) { return fmtDist(dist(refPos(), [lat, lng])); }
+
+// Accesos rápidos: cercanos, favoritos, recientes
+function mostrarAccesos() {
+  cerrarResultados();
+  titulo('Cerca tuyo');
+  const chips = document.createElement('div'); chips.className = 'chips';
+  CATS.forEach(c => {
+    const b = document.createElement('button'); b.textContent = `${c.ico} ${c.txt}`;
+    b.onclick = () => buscarCercanos(c); chips.appendChild(b);
+  });
+  $('resultados').appendChild(chips);
+  const favs = leer('favoritos');
+  if (favs.length) {
+    titulo('Favoritos');
+    favs.forEach((f, i) => item('⭐ ' + f.nombre, subDist(f.lat, f.lng), f.lat, f.lng, () => {
+      const v = leer('favoritos'); v.splice(i, 1); guardar('favoritos', v); actualizarEstrella(); mostrarAccesos();
+    }));
+  }
+  const rec = leer('recientes');
+  if (rec.length) {
+    titulo('Recientes');
+    rec.slice(0, 8).forEach((r, i) => item('🕘 ' + r.nombre, subDist(r.lat, r.lng), r.lat, r.lng, () => {
+      const v = leer('recientes'); v.splice(i, 1); guardar('recientes', v); mostrarAccesos();
+    }));
+  }
+}
+$('q').addEventListener('focus', () => { if (!$('q').value.trim()) mostrarAccesos(); });
+$('q').addEventListener('input', () => { if (!$('q').value.trim()) mostrarAccesos(); });
+
+// ---------- Búsqueda ----------
 async function buscar() {
-  const q = $('q').value.trim(); if (!q) return;
-  if (!navigator.onLine) { toast('Sin internet: tocá el mapa (mantener apretado) para elegir destino'); return; }
-  const b = map.getBounds();
-  const url = 'https://nominatim.openstreetmap.org/search?format=jsonv2&limit=8&accept-language=es&q=' +
-    encodeURIComponent(q) + `&viewbox=${b.getWest()},${b.getNorth()},${b.getEast()},${b.getSouth()}`;
-  $('resultados').innerHTML = '<div>Buscando…</div>';
-  try {
-    const r = await fetch(url); const data = await r.json();
-    $('resultados').innerHTML = '';
-    if (!data.length) { $('resultados').innerHTML = '<div>No encontré nada</div>'; return; }
-    data.forEach(d => {
-      const el = document.createElement('div'); el.textContent = d.display_name;
-      el.onclick = () => { $('resultados').innerHTML = ''; $('q').blur();
-        ponerDestino(L.latLng(+d.lat, +d.lon), d.display_name.split(',').slice(0, 2).join(',')); };
-      $('resultados').appendChild(el);
-    });
-  } catch (e) { $('resultados').innerHTML = '<div>Error buscando. ¿Tenés internet?</div>'; }
+  const q = $('q').value.trim(); if (!q) { mostrarAccesos(); return; }
+  cerrarResultados();
+  // Favoritos que coinciden, siempre primero
+  const nq = norm(q);
+  leer('favoritos').filter(f => norm(f.nombre).includes(nq))
+    .forEach(f => item('⭐ ' + f.nombre, subDist(f.lat, f.lng), f.lat, f.lng));
+
+  if (navigator.onLine) {
+    mensaje('Buscando…');
+    try {
+      const b = map.getBounds();
+      const url = 'https://nominatim.openstreetmap.org/search?format=jsonv2&limit=10&accept-language=es&q=' +
+        encodeURIComponent(q) + `&viewbox=${b.getWest()},${b.getNorth()},${b.getEast()},${b.getSouth()}`;
+      const data = await (await fetch(url)).json();
+      $('resultados').lastChild.remove(); // "Buscando…"
+      if (!data.length) mensaje('No encontré nada en internet');
+      data.forEach(d => item(d.display_name.split(',').slice(0, 2).join(','), subDist(+d.lat, +d.lon), +d.lat, +d.lon));
+      return;
+    } catch (e) {
+      $('resultados').lastChild.remove();
+      // sin respuesta: sigue con la búsqueda local
+    }
+  }
+  await buscarLocal(q);
+}
+async function buscarLocal(q) {
+  const lugares = await lugaresLocales();
+  if (!lugares.length) { mensaje('Sin internet y sin zonas descargadas. Descargá zonas desde 🗺️.'); return; }
+  const ABREV = { av: 'avenida', 'av.': 'avenida', gral: 'general', 'gral.': 'general', pte: 'presidente', 'pte.': 'presidente', dr: 'doctor', 'dr.': 'doctor', sta: 'santa', 'sta.': 'santa' };
+  const palabras = norm(q).split(/\s+/).filter(Boolean).map(w => ABREV[w] || w), p0 = palabras[0], ref = refPos();
+  const res = lugares.filter(l => palabras.every(w => l.s.includes(w)))
+    .map(l => ({ l, d: dist(ref, [l.lat, l.lng]), pri: l.s.startsWith(p0) ? 0 : 1 }))
+    .sort((a, b) => a.pri - b.pri || a.d - b.d).slice(0, 25);
+  titulo('Sin internet · zonas descargadas');
+  if (!res.length) { mensaje('No encontré nada en tus zonas descargadas'); return; }
+  res.forEach(({ l, d }) => item(`${l.n} · ${l.d}`, fmtDist(d), l.lat, l.lng));
 }
 $('btnBuscar').onclick = buscar;
-$('q').addEventListener('keydown', e => { if (e.key === 'Enter') buscar(); });
+$('q').addEventListener('keydown', e => { if (e.key === 'Enter') { buscar(); $('q').blur(); } });
+
+// ---------- Lugares cercanos ----------
+function tipoDe(t) {
+  if (t.highway) return 'Calle';
+  if (t.place) return 'Localidad';
+  const v = t.amenity || t.shop || t.tourism || t.leisure || '';
+  return TIPOS[v] || v.replace(/_/g, ' ');
+}
+function aLugar(el, zona) {
+  const t = el.tags || {}, c = el.center || el;
+  if (c.lat == null) return null;
+  const cat = CATS.find(x => x.m(t));
+  const n = t.name || t.brand || t.operator || (cat ? cat.txt : '');
+  if (!n) return null;
+  return { z: zona, n, d: tipoDe(t), k: cat ? cat.k : '', lat: c.lat, lng: c.lon, s: norm(n) };
+}
+async function overpass(q) {
+  const r = await fetch(OVERPASS, {
+    method: 'POST', body: 'data=' + encodeURIComponent(q),
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+  });
+  if (!r.ok) throw new Error('Overpass ' + r.status);
+  return (await r.json()).elements || [];
+}
+async function buscarCercanos(cat) {
+  cerrarResultados(); $('q').blur();
+  const ref = refPos();
+  let lista = [], local = false;
+  if (navigator.onLine) {
+    mensaje(`Buscando ${cat.txt.toLowerCase()} cerca…`);
+    try {
+      const radio = modo === 'foot' ? 1500 : 5000;
+      const els = await overpass(`[out:json][timeout:25];(${cat.ov}(around:${radio},${ref[0]},${ref[1]}););out tags center 100;`);
+      lista = els.map(e => aLugar(e, '')).filter(Boolean);
+    } catch (e) { local = true; }
+    $('resultados').innerHTML = '';
+  } else local = true;
+  if (local) lista = (await lugaresLocales()).filter(l => l.k === cat.k);
+
+  lista = lista.map(l => ({ ...l, dd: dist(ref, [l.lat, l.lng]) })).sort((a, b) => a.dd - b.dd).slice(0, 25);
+  titulo(`${cat.ico} ${cat.txt}${local ? ' · sin internet' : ''}`);
+  if (!lista.length) { mensaje(local ? 'Nada en tus zonas descargadas' : 'No encontré nada cerca'); return; }
+  lista.forEach(l => {
+    item(l.n, fmtDist(l.dd), l.lat, l.lng);
+    const btn = document.createElement('button'); btn.textContent = 'Ir acá';
+    btn.onclick = () => { cerrarResultados(); ponerDestino(L.latLng(l.lat, l.lng), l.n); };
+    const cont = document.createElement('div'); cont.innerHTML = `<b></b><br>${fmtDist(l.dd)}<br>`;
+    cont.querySelector('b').textContent = l.n; cont.appendChild(btn);
+    L.circleMarker([l.lat, l.lng], { radius: 8, color: '#e65100', fillOpacity: .8 }).bindPopup(cont).addTo(capaResultados);
+  });
+  map.fitBounds(L.latLngBounds(lista.map(l => [l.lat, l.lng]).concat([ref])), { padding: [40, 40], maxZoom: 16 });
+}
 
 // Mantener apretado (o clic derecho) en el mapa = destino
 map.on('contextmenu', e => ponerDestino(e.latlng, 'Punto elegido'));
 
 function ponerDestino(latlng, nombre) {
   destino = { latlng, nombre };
+  agregarReciente(nombre, latlng);
   if (destMarker) destMarker.remove();
   destMarker = L.marker(latlng).addTo(map).bindPopup(nombre);
   calcularRuta();
@@ -206,7 +419,8 @@ function dibujarRuta(encuadrar) {
   if (lineaRuta) lineaRuta.remove();
   lineaRuta = L.polyline(ruta.coords, { color: '#1565c0', weight: 7, opacity: .8 }).addTo(map);
   if (encuadrar) map.fitBounds(lineaRuta.getBounds(), { padding: [40, 160] });
-  $('resumen').innerHTML = `<b>${fmtDist(ruta.distance)}</b> · ${fmtTiempo(ruta.duration)} → ${destino.nombre}`;
+  $('resumen').innerHTML = `<b>${fmtDist(ruta.distance)}</b> · ${fmtTiempo(ruta.duration)} → `;
+  $('resumen').appendChild(document.createTextNode(destino.nombre));
   const ol = $('pasos'); ol.innerHTML = '';
   ruta.steps.forEach((s, i) => {
     const li = document.createElement('li'); li.id = 'p' + i;
@@ -216,6 +430,7 @@ function dibujarRuta(encuadrar) {
   });
   $('panel').classList.remove('oculto'); document.body.classList.add('con-panel');
   $('btnVoz').textContent = vozOn ? '🔊' : '🔇';
+  actualizarEstrella();
 }
 
 // ---------- Navegación ----------
@@ -224,6 +439,7 @@ function locStep(i) { const l = ruta.steps[i].maneuver.location; return [l[1], l
 function iniciarNav() {
   if (!ruta) return;
   navegando = true; seguir = true; paso = 1; avisado = {}; fueraCount = 0;
+  cerrarResultados();
   $('top').classList.add('oculto'); $('banner').classList.remove('oculto');
   $('btnNavegar').textContent = '⏸ Pausar';
   if (miPos) map.setView(miPos, 17);
@@ -244,7 +460,7 @@ function actualizarNav() {
 
   // ¿Pasamos algún giro? (también salta si ya estamos más cerca del siguiente)
   while (paso < ruta.steps.length - 1 &&
-         (dist(p, locStep(paso)) < cfg.llegada || dist(p, locStep(paso + 1)) < dist(p, locStep(paso)) && dist(p, locStep(paso)) < 60)) {
+         (dist(p, locStep(paso)) < cfg.llegada || (dist(p, locStep(paso + 1)) < dist(p, locStep(paso)) && dist(p, locStep(paso)) < 60))) {
     paso++;
   }
   const s = ruta.steps[paso], d = dist(p, locStep(paso)), txt = indicacion(s);
@@ -284,55 +500,164 @@ $('btnCancelar').onclick = () => {
   $('panel').classList.add('oculto'); document.body.classList.remove('con-panel');
 };
 
-// ---------- Offline: descarga de mapas ----------
+// ---------- Offline: imágenes del mapa ----------
 function lon2x(lon, z) { return Math.floor((lon + 180) / 360 * 2 ** z); }
 function lat2y(lat, z) { const r = lat * Math.PI / 180; return Math.floor((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2 * 2 ** z); }
 function urlTile(z, x, y) { return TILE_URL.replace('{z}', z).replace('{x}', x).replace('{y}', y); }
 
-async function bajarTiles(lista, mostrar) {
-  let hechos = 0, i = 0;
+// Descarga (o confirma que ya están) una lista de imágenes; devuelve cantidad y bytes
+async function bajarTiles(lista, onProg) {
+  const cache = await caches.open(TILE_CACHE);
+  let hechos = 0, bytes = 0, fallas = 0, i = 0;
   const worker = async () => {
     while (i < lista.length) {
       const u = lista[i++];
-      try { await fetch(u, { mode: 'cors' }); } catch (e) {}
+      try {
+        const hit = await cache.match(u);
+        if (hit) bytes += (await hit.blob()).size;
+        else {
+          const r = await fetch(u, { mode: 'cors' });
+          if (r.ok) { bytes += (await r.clone().blob()).size; await cache.put(u, r); } else fallas++;
+        }
+      } catch (e) { fallas++; }
       hechos++;
-      if (mostrar && hechos % 50 === 0) toast(`Descargando mapa… ${hechos}/${lista.length}`, 4000);
+      if (onProg) onProg(hechos, lista.length);
     }
   };
   await Promise.all([worker(), worker(), worker()]); // pocas conexiones, para no abusar del servidor
-  return hechos;
+  return { hechos, bytes, fallas };
 }
 
-// Tiles a lo largo de la ruta (zoom 13 a 17), así la navegación sigue sin señal
+// Imágenes a lo largo de la ruta (zoom 13 a 17), así la navegación sigue sin señal
 function descargarTilesRuta() {
   if (!ruta || !navigator.onLine) return;
   const set = new Set();
   for (const z of [13, 14, 15, 16, 17]) {
-    for (let i = 0; i < ruta.coords.length; i++) {
-      const [lat, lng] = ruta.coords[i];
-      const x = lon2x(lng, z), y = lat2y(lat, z);
-      const r = z >= 16 ? 1 : 0; // un margen alrededor en zooms altos
+    for (const [lat, lng] of ruta.coords) {
+      const x = lon2x(lng, z), y = lat2y(lat, z), r = z >= 16 ? 1 : 0;
       for (let dx = -r; dx <= r; dx++) for (let dy = -r; dy <= r; dy++) set.add(urlTile(z, x + dx, y + dy));
     }
   }
-  const lista = [...set].slice(0, MAX_TILES);
-  bajarTiles(lista, false).then(n => console.log('Tiles de ruta guardados:', n));
+  bajarTiles([...set].slice(0, MAX_TILES_RUTA)).then(r => console.log('Mapas de la ruta guardados:', r.hechos));
 }
 
-// Botón ⬇️: guarda la zona visible desde el zoom actual hasta 17
-$('btnOffline').onclick = async () => {
-  if (!navigator.onLine) { toast('Necesitás internet para descargar'); return; }
-  const b = map.getBounds(), z0 = Math.max(10, map.getZoom());
+// ---------- Offline: administrador de zonas ----------
+function tilesDeZona(bb, zMax) { // bb = [s, w, n, e]
   const lista = [];
-  for (let z = z0; z <= 17; z++) {
-    const x1 = lon2x(b.getWest(), z), x2 = lon2x(b.getEast(), z);
-    const y1 = lat2y(b.getNorth(), z), y2 = lat2y(b.getSouth(), z);
+  for (let z = 10; z <= zMax; z++) {
+    const x1 = lon2x(bb[1], z), x2 = lon2x(bb[3], z), y1 = lat2y(bb[2], z), y2 = lat2y(bb[0], z);
     for (let x = x1; x <= x2; x++) for (let y = y1; y <= y2; y++) lista.push(urlTile(z, x, y));
   }
-  if (lista.length > MAX_TILES) { toast(`Zona muy grande (${lista.length} imágenes). Acercá el mapa y probá de nuevo.`, 4000); return; }
-  if (!confirm(`Se van a descargar ${lista.length} imágenes de mapa (~${Math.round(lista.length * 0.02)} MB). ¿Seguimos?`)) return;
-  const n = await bajarTiles(lista, true);
-  toast(`Listo: ${n} imágenes guardadas para usar sin internet`, 4000);
+  return lista;
+}
+
+async function mostrarZonas() {
+  $('zonas').classList.remove('oculto');
+  if (navigator.storage && navigator.storage.estimate) {
+    const e = await navigator.storage.estimate();
+    $('almacen').textContent = `Espacio usado por la app: ${fmtMB(e.usage || 0)} de ${fmtMB(e.quota || 0)} disponibles`;
+  }
+  const zonas = (await dbGetAll('zonas')).sort((a, b) => b.fecha - a.fecha);
+  const cont = $('listaZonas'); cont.innerHTML = '';
+  if (capaZonas) capaZonas.remove();
+  capaZonas = L.layerGroup().addTo(map);
+  if (!zonas.length) cont.innerHTML = '<p style="color:#666;font-size:14px">Todavía no descargaste ninguna zona. Mové el mapa a la zona que quieras y tocá el botón de arriba.</p>';
+  zonas.forEach(z => {
+    const bounds = [[z.bbox[0], z.bbox[1]], [z.bbox[2], z.bbox[3]]];
+    L.rectangle(bounds, { color: '#2e7d32', weight: 2, fillOpacity: .05 }).addTo(capaZonas);
+    const d = document.createElement('div'); d.className = 'zona';
+    d.innerHTML = '<b></b><div class="info"></div><div class="row"><button class="ver">👁 Ver</button><button class="act">🔄 Actualizar</button><button class="peligro bor">🗑 Borrar</button></div>';
+    d.querySelector('b').textContent = z.nombre;
+    d.querySelector('.info').textContent =
+      `${fmtMB(z.bytes)} · ${z.tiles.length} imágenes (hasta zoom ${z.zMax}) · ${z.lugares} calles y lugares · ${new Date(z.fecha).toLocaleDateString('es-AR')}`;
+    d.querySelector('.ver').onclick = () => { $('zonas').classList.add('oculto'); map.fitBounds(bounds); };
+    d.querySelector('.act').onclick = () => descargarZona(z);
+    d.querySelector('.bor').onclick = () => borrarZona(z);
+    cont.appendChild(d);
+  });
+}
+function cerrarZonas() { $('zonas').classList.add('oculto'); if (capaZonas) { capaZonas.remove(); capaZonas = null; } }
+$('btnZonas').onclick = mostrarZonas;
+$('btnCerrarZonas').onclick = cerrarZonas;
+
+function progreso(txt, frac) {
+  $('progreso').classList.remove('oculto');
+  $('progTxt').textContent = txt;
+  $('barra').style.width = Math.round((frac || 0) * 100) + '%';
+}
+
+// Descarga una zona nueva (la visible) o actualiza una existente
+async function descargarZona(existente) {
+  if (descargando) { toast('Ya hay una descarga en curso'); return; }
+  if (!navigator.onLine) { toast('Necesitás internet para descargar'); return; }
+  let bb, nombre;
+  if (existente) { bb = existente.bbox; nombre = existente.nombre; }
+  else {
+    const b = map.getBounds();
+    bb = [b.getSouth(), b.getWest(), b.getNorth(), b.getEast()];
+  }
+  // Máximo detalle que entra en el límite
+  let zMax = 17, lista = tilesDeZona(bb, zMax);
+  while (lista.length > MAX_TILES_ZONA && zMax > 14) { zMax--; lista = tilesDeZona(bb, zMax); }
+  if (lista.length > MAX_TILES_ZONA) { toast('La zona es muy grande. Acercá el mapa y probá de nuevo.', 4000); return; }
+  if (!existente) {
+    nombre = prompt(`Nombre para esta zona (${lista.length} imágenes, ~${Math.max(1, Math.round(lista.length * 0.02))} MB, detalle hasta zoom ${zMax}):`, 'Mi zona');
+    if (!nombre) return;
+  }
+  descargando = true;
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+  const id = existente ? existente.id : String(Date.now());
+  try {
+    // 1) Calles y lugares para buscar sin internet
+    progreso('Descargando calles y lugares…', 0);
+    const s = bb.map(v => v.toFixed(5)).join(',');
+    const q = `[out:json][timeout:120];(way["highway"]["name"](${s});node["place"]["name"](${s});` +
+      `nwr["name"]["amenity"](${s});nwr["name"]["shop"](${s});nwr["name"]["tourism"](${s});nwr["name"]["leisure"](${s});` +
+      CATS.map(c => `${c.ov}(${s});`).join('') + ');out tags center qt;';
+    let lugares = [];
+    try {
+      const vistos = new Set();
+      for (const el of await overpass(q)) {
+        const l = aLugar(el, id); if (!l) continue;
+        // una misma calle viene en muchos tramos: dejamos uno por nombre cada ~1 km
+        const key = l.d === 'Calle' ? `${l.s}|${Math.round(l.lat * 100)}|${Math.round(l.lng * 100)}` : `${el.type}${el.id}`;
+        if (vistos.has(key)) continue; vistos.add(key); lugares.push(l);
+      }
+    } catch (e) { toast('No pude bajar las calles y lugares (servidor ocupado). Los mapas se descargan igual.', 4000); }
+
+    // 2) Imágenes del mapa
+    const r = await bajarTiles(lista, (n, t) => progreso(`Descargando mapa… ${n}/${t}`, n / t));
+
+    // 3) Guardar
+    if (existente) await dbBorrarZona(id);
+    if (lugares.length) await dbAddMany('lugares', lugares);
+    await dbPut('zonas', { id, nombre, bbox: bb, fecha: Date.now(), tiles: lista, zMax, bytes: r.bytes, lugares: lugares.length });
+    lugaresCache = null;
+    toast(`Zona "${nombre}" lista ✅${r.fallas ? ` (${r.fallas} imágenes fallaron, tocá Actualizar)` : ''}`, 4000);
+  } catch (e) {
+    toast('Error descargando la zona: ' + e.message, 4000);
+  } finally {
+    descargando = false;
+    $('progreso').classList.add('oculto');
+    if (!$('zonas').classList.contains('oculto')) mostrarZonas();
+  }
+}
+$('btnDescargarZona').onclick = () => descargarZona(null);
+
+async function borrarZona(z) {
+  if (!confirm(`¿Borrar la zona "${z.nombre}"?`)) return;
+  // Solo borramos imágenes que no usen otras zonas
+  const otras = new Set();
+  (await dbGetAll('zonas')).filter(x => x.id !== z.id).forEach(x => x.tiles.forEach(u => otras.add(u)));
+  const cache = await caches.open(TILE_CACHE);
+  await Promise.all(z.tiles.filter(u => !otras.has(u)).map(u => cache.delete(u)));
+  await dbBorrarZona(z.id); lugaresCache = null;
+  toast('Zona borrada'); mostrarZonas();
+}
+$('btnBorrarTodo').onclick = async () => {
+  if (!confirm('¿Borrar todos los mapas y zonas guardados? (los favoritos no se borran)')) return;
+  await caches.delete(TILE_CACHE); await dbBorrarTodo(); lugaresCache = null;
+  toast('Mapas guardados borrados'); mostrarZonas();
 };
 
 // ---------- Estado de red ----------

@@ -1,5 +1,5 @@
 // Service worker: guarda la app y los mapas para usar sin internet
-const APP = 'mimapa-app-v1';
+const APP = 'mimapa-app-v2';
 const TILES = 'mimapa-tiles-v1';
 const ARCHIVOS = [
   './', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png',
@@ -35,8 +35,8 @@ self.addEventListener('fetch', e => {
     return;
   }
 
-  // Búsqueda y rutas: siempre red (necesitan internet)
-  if (url.hostname.includes('nominatim') || url.hostname.includes('routing')) return;
+  // Búsqueda, lugares y rutas: siempre red (necesitan internet)
+  if (url.hostname.includes('nominatim') || url.hostname.includes('routing') || url.hostname.includes('overpass')) return;
 
   // App: red primero (para tener actualizaciones), caché si no hay señal
   e.respondWith(

@@ -35,3 +35,25 @@ body.con-panel #fabs { bottom: 150px; }
 #estadoRed { position: absolute; left: 8px; bottom: 8px; z-index: 999; font-size: 12px; background: rgba(255,255,255,.85); padding: 2px 6px; border-radius: 6px; }
 
 .yo { width: 18px; height: 18px; background: #1e88e5; border: 3px solid #fff; border-radius: 50%; box-shadow: 0 0 6px rgba(0,0,0,.5); }
+
+/* Búsqueda: accesos rápidos */
+#resultados .titulo { font-size: 12px; color: #666; padding: 8px 12px 4px; border: none; text-transform: uppercase; }
+#resultados .item { display: flex; justify-content: space-between; gap: 8px; }
+#resultados .item small { color: #888; white-space: nowrap; }
+#resultados .borrar { color: #c62828; padding: 0 6px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 10px 10px !important; border: none !important; }
+.chips button { font-size: 13px; padding: 7px 10px; border-radius: 16px; box-shadow: none; background: #eef3fb; }
+
+/* Hoja de zonas */
+.hoja { position: absolute; left: 0; right: 0; bottom: 0; z-index: 1500; background: #fff; padding: 14px; border-radius: 14px 14px 0 0; box-shadow: 0 -2px 10px rgba(0,0,0,.35); max-height: 80vh; overflow: auto; }
+.hoja .cab { display: flex; justify-content: space-between; align-items: center; font-size: 18px; margin-bottom: 8px; }
+.hoja .cab button { box-shadow: none; }
+#almacen { font-size: 13px; color: #555; margin-bottom: 10px; }
+.ancho { width: 100%; margin: 6px 0; }
+.peligro { background: #fdecea; color: #c62828; }
+#progreso { margin: 8px 0; font-size: 13px; }
+#progreso #barra { height: 8px; background: #1565c0; border-radius: 4px; width: 0; transition: width .2s; margin-bottom: 4px; }
+.zona { border: 1px solid #e0e0e0; border-radius: 10px; padding: 10px; margin: 8px 0; }
+.zona .info { font-size: 13px; color: #666; margin: 4px 0 8px; }
+.zona .row button { flex: 1; font-size: 14px; padding: 8px; box-shadow: none; background: #eef3fb; }
+.zona .row button.peligro { background: #fdecea; }

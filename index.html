@@ -36,7 +36,7 @@
   <!-- Botones flotantes -->
   <div id="fabs">
     <button id="btnUbicar" title="Mi ubicación">📍</button>
-    <button id="btnOffline" title="Descargar zona para usar sin internet">⬇️</button>
+    <button id="btnZonas" title="Mapas sin internet">🗺️</button>
   </div>
 
   <!-- Panel inferior de ruta -->
@@ -44,11 +44,22 @@
     <div id="resumen"></div>
     <div class="row">
       <button id="btnNavegar" class="primario">▶ Iniciar</button>
-      <button id="btnPasos">☰ Pasos</button>
+      <button id="btnPasos">☰</button>
+      <button id="btnFav" title="Guardar en favoritos">☆</button>
       <button id="btnVoz">🔊</button>
       <button id="btnCancelar">✕</button>
     </div>
     <ol id="pasos" class="oculto"></ol>
+  </div>
+
+  <!-- Administrador de zonas offline -->
+  <div id="zonas" class="hoja oculto">
+    <div class="cab"><b>Mapas sin internet</b><button id="btnCerrarZonas">✕</button></div>
+    <div id="almacen"></div>
+    <button id="btnDescargarZona" class="primario ancho">⬇️ Descargar la zona que estoy viendo</button>
+    <div id="progreso" class="oculto"><div id="barra"></div><span id="progTxt"></span></div>
+    <div id="listaZonas"></div>
+    <button id="btnBorrarTodo" class="ancho peligro">Borrar todos los mapas guardados</button>
   </div>
 
   <div id="toast" class="oculto"></div>
