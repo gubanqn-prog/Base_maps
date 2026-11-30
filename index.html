@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <meta name="theme-color" content="#1565c0">
+  <title>Mi Mapa</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon-192.png">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="map"></div>
+
+  <!-- Panel de búsqueda -->
+  <div id="top">
+    <div class="row">
+      <input id="q" type="search" placeholder="¿A dónde vas?" autocomplete="off">
+      <button id="btnBuscar" title="Buscar">🔍</button>
+    </div>
+    <div id="resultados"></div>
+    <div class="row modos">
+      <button class="modo activo" data-modo="car">🚗 Auto</button>
+      <button class="modo" data-modo="bike">🚲 Bici</button>
+      <button class="modo" data-modo="foot">🚶 A pie</button>
+    </div>
+  </div>
+
+  <!-- Cartel de navegación -->
+  <div id="banner" class="oculto">
+    <div id="bannerDist"></div>
+    <div id="bannerTxt"></div>
+  </div>
+
+  <!-- Botones flotantes -->
+  <div id="fabs">
+    <button id="btnUbicar" title="Mi ubicación">📍</button>
+    <button id="btnOffline" title="Descargar zona para usar sin internet">⬇️</button>
+  </div>
+
+  <!-- Panel inferior de ruta -->
+  <div id="panel" class="oculto">
+    <div id="resumen"></div>
+    <div class="row">
+      <button id="btnNavegar" class="primario">▶ Iniciar</button>
+      <button id="btnPasos">☰ Pasos</button>
+      <button id="btnVoz">🔊</button>
+      <button id="btnCancelar">✕</button>
+    </div>
+    <ol id="pasos" class="oculto"></ol>
+  </div>
+
+  <div id="toast" class="oculto"></div>
+  <div id="estadoRed"></div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <script src="app.js"></script>
+</body>
+</html>
