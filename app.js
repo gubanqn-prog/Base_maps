@@ -16,8 +16,6 @@ const AVISOS = {
   foot: { lejos: 80,  cerca: 15, llegada: 15 },
 };
 const DESVIO_M = 50;            // metros fuera de la ruta para recalcular
-const MAX_TILES_RUTA = 2500;    // límites de descarga (política de uso de OSM)
-const MAX_TILES_ZONA = 3000;
 
 // Categorías de "lugares cercanos"
 const CATS = [
@@ -53,7 +51,7 @@ let vozOn = localStorage.getItem('voz') !== '0';
 let seguir = true;
 let wakeLock = null;
 let recalculando = false;
-let descargando = false;
+let descargando = false;  // descarga de zona en curso
 
 // ---------- Mapa ----------
 const map = L.map('map', { zoomControl: false }).setView([-34.6037, -58.3816], 13);
@@ -411,7 +409,6 @@ async function calcularRuta(silencioso = false) {
     };
     localStorage.setItem('ultimaRuta', JSON.stringify(ruta));
     dibujarRuta(!silencioso);
-    descargarTilesRuta(); // en segundo plano, para poder seguir sin internet
   } catch (e) { toast('No pude calcular la ruta: ' + e.message); }
 }
 
@@ -500,68 +497,30 @@ $('btnCancelar').onclick = () => {
   $('panel').classList.add('oculto'); document.body.classList.remove('con-panel');
 };
 
-// ---------- Offline: imágenes del mapa ----------
-function lon2x(lon, z) { return Math.floor((lon + 180) / 360 * 2 ** z); }
-function lat2y(lat, z) { const r = lat * Math.PI / 180; return Math.floor((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2 * 2 ** z); }
-function urlTile(z, x, y) { return TILE_URL.replace('{z}', z).replace('{x}', x).replace('{y}', y); }
+// ---------- Offline: datos para buscar sin internet ----------
+// Importante: NO se descargan imágenes del mapa por adelantado. La política de
+// tile.openstreetmap.org prohíbe la descarga masiva y el uso offline. Solo se
+// guardan en caché las imágenes que ya viste (ver sw.js), y lo que se descarga
+// acá son calles y lugares (vía Overpass) para la búsqueda sin internet.
+const MAX_KM2_ZONA = 1500;
 
-// Descarga (o confirma que ya están) una lista de imágenes; devuelve cantidad y bytes
-async function bajarTiles(lista, onProg) {
-  const cache = await caches.open(TILE_CACHE);
-  let hechos = 0, bytes = 0, fallas = 0, i = 0;
-  const worker = async () => {
-    while (i < lista.length) {
-      const u = lista[i++];
-      try {
-        const hit = await cache.match(u);
-        if (hit) bytes += (await hit.blob()).size;
-        else {
-          const r = await fetch(u, { mode: 'cors' });
-          if (r.ok) { bytes += (await r.clone().blob()).size; await cache.put(u, r); } else fallas++;
-        }
-      } catch (e) { fallas++; }
-      hechos++;
-      if (onProg) onProg(hechos, lista.length);
-    }
-  };
-  await Promise.all([worker(), worker(), worker()]); // pocas conexiones, para no abusar del servidor
-  return { hechos, bytes, fallas };
-}
-
-// Imágenes a lo largo de la ruta (zoom 13 a 17), así la navegación sigue sin señal
-function descargarTilesRuta() {
-  if (!ruta || !navigator.onLine) return;
-  const set = new Set();
-  for (const z of [13, 14, 15, 16, 17]) {
-    for (const [lat, lng] of ruta.coords) {
-      const x = lon2x(lng, z), y = lat2y(lat, z), r = z >= 16 ? 1 : 0;
-      for (let dx = -r; dx <= r; dx++) for (let dy = -r; dy <= r; dy++) set.add(urlTile(z, x + dx, y + dy));
-    }
-  }
-  bajarTiles([...set].slice(0, MAX_TILES_RUTA)).then(r => console.log('Mapas de la ruta guardados:', r.hechos));
-}
-
-// ---------- Offline: administrador de zonas ----------
-function tilesDeZona(bb, zMax) { // bb = [s, w, n, e]
-  const lista = [];
-  for (let z = 10; z <= zMax; z++) {
-    const x1 = lon2x(bb[1], z), x2 = lon2x(bb[3], z), y1 = lat2y(bb[2], z), y2 = lat2y(bb[0], z);
-    for (let x = x1; x <= x2; x++) for (let y = y1; y <= y2; y++) lista.push(urlTile(z, x, y));
-  }
-  return lista;
+function areaKm2(bb) { // bb = [s, w, n, e]
+  const lat = (bb[0] + bb[2]) / 2 * Math.PI / 180;
+  return (bb[2] - bb[0]) * 111 * (bb[3] - bb[1]) * 111 * Math.cos(lat);
 }
 
 async function mostrarZonas() {
   $('zonas').classList.remove('oculto');
   if (navigator.storage && navigator.storage.estimate) {
     const e = await navigator.storage.estimate();
-    $('almacen').textContent = `Espacio usado por la app: ${fmtMB(e.usage || 0)} de ${fmtMB(e.quota || 0)} disponibles`;
+    $('almacen').textContent = `Espacio usado por la app: ${fmtMB(e.usage || 0)}. ` +
+      'Las zonas guardan calles y lugares para buscar sin internet; el mapa sin señal muestra solo lo que ya viste antes.';
   }
   const zonas = (await dbGetAll('zonas')).sort((a, b) => b.fecha - a.fecha);
   const cont = $('listaZonas'); cont.innerHTML = '';
   if (capaZonas) capaZonas.remove();
   capaZonas = L.layerGroup().addTo(map);
-  if (!zonas.length) cont.innerHTML = '<p style="color:#666;font-size:14px">Todavía no descargaste ninguna zona. Mové el mapa a la zona que quieras y tocá el botón de arriba.</p>';
+  if (!zonas.length) cont.innerHTML = '<p style="color:#666;font-size:14px">Todavía no guardaste ninguna zona. Mové el mapa a la zona que quieras y tocá el botón de arriba.</p>';
   zonas.forEach(z => {
     const bounds = [[z.bbox[0], z.bbox[1]], [z.bbox[2], z.bbox[3]]];
     L.rectangle(bounds, { color: '#2e7d32', weight: 2, fillOpacity: .05 }).addTo(capaZonas);
@@ -569,7 +528,7 @@ async function mostrarZonas() {
     d.innerHTML = '<b></b><div class="info"></div><div class="row"><button class="ver">👁 Ver</button><button class="act">🔄 Actualizar</button><button class="peligro bor">🗑 Borrar</button></div>';
     d.querySelector('b').textContent = z.nombre;
     d.querySelector('.info').textContent =
-      `${fmtMB(z.bytes)} · ${z.tiles.length} imágenes (hasta zoom ${z.zMax}) · ${z.lugares} calles y lugares · ${new Date(z.fecha).toLocaleDateString('es-AR')}`;
+      `${z.lugares} calles y lugares · ${Math.round(areaKm2(z.bbox))} km² · ${new Date(z.fecha).toLocaleDateString('es-AR')}`;
     d.querySelector('.ver').onclick = () => { $('zonas').classList.add('oculto'); map.fitBounds(bounds); };
     d.querySelector('.act').onclick = () => descargarZona(z);
     d.querySelector('.bor').onclick = () => borrarZona(z);
@@ -586,7 +545,7 @@ function progreso(txt, frac) {
   $('barra').style.width = Math.round((frac || 0) * 100) + '%';
 }
 
-// Descarga una zona nueva (la visible) o actualiza una existente
+// Descarga calles y lugares de una zona nueva (la visible) o actualiza una existente
 async function descargarZona(existente) {
   if (descargando) { toast('Ya hay una descarga en curso'); return; }
   if (!navigator.onLine) { toast('Necesitás internet para descargar'); return; }
@@ -595,47 +554,34 @@ async function descargarZona(existente) {
   else {
     const b = map.getBounds();
     bb = [b.getSouth(), b.getWest(), b.getNorth(), b.getEast()];
-  }
-  // Máximo detalle que entra en el límite
-  let zMax = 17, lista = tilesDeZona(bb, zMax);
-  while (lista.length > MAX_TILES_ZONA && zMax > 14) { zMax--; lista = tilesDeZona(bb, zMax); }
-  if (lista.length > MAX_TILES_ZONA) { toast('La zona es muy grande. Acercá el mapa y probá de nuevo.', 4000); return; }
-  if (!existente) {
-    nombre = prompt(`Nombre para esta zona (${lista.length} imágenes, ~${Math.max(1, Math.round(lista.length * 0.02))} MB, detalle hasta zoom ${zMax}):`, 'Mi zona');
+    if (areaKm2(bb) > MAX_KM2_ZONA) { toast(`La zona es muy grande (${Math.round(areaKm2(bb))} km²). Acercá el mapa y probá de nuevo.`, 4000); return; }
+    nombre = prompt('Nombre para esta zona:', 'Mi zona');
     if (!nombre) return;
   }
   descargando = true;
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   const id = existente ? existente.id : String(Date.now());
   try {
-    // 1) Calles y lugares para buscar sin internet
-    progreso('Descargando calles y lugares…', 0);
+    progreso('Descargando calles y lugares…', 0.3);
     const s = bb.map(v => v.toFixed(5)).join(',');
     const q = `[out:json][timeout:120];(way["highway"]["name"](${s});node["place"]["name"](${s});` +
       `nwr["name"]["amenity"](${s});nwr["name"]["shop"](${s});nwr["name"]["tourism"](${s});nwr["name"]["leisure"](${s});` +
       CATS.map(c => `${c.ov}(${s});`).join('') + ');out tags center qt;';
-    let lugares = [];
-    try {
-      const vistos = new Set();
-      for (const el of await overpass(q)) {
-        const l = aLugar(el, id); if (!l) continue;
-        // una misma calle viene en muchos tramos: dejamos uno por nombre cada ~1 km
-        const key = l.d === 'Calle' ? `${l.s}|${Math.round(l.lat * 100)}|${Math.round(l.lng * 100)}` : `${el.type}${el.id}`;
-        if (vistos.has(key)) continue; vistos.add(key); lugares.push(l);
-      }
-    } catch (e) { toast('No pude bajar las calles y lugares (servidor ocupado). Los mapas se descargan igual.', 4000); }
-
-    // 2) Imágenes del mapa
-    const r = await bajarTiles(lista, (n, t) => progreso(`Descargando mapa… ${n}/${t}`, n / t));
-
-    // 3) Guardar
+    const lugares = [], vistos = new Set();
+    for (const el of await overpass(q)) {
+      const l = aLugar(el, id); if (!l) continue;
+      // una misma calle viene en muchos tramos: dejamos uno por nombre cada ~1 km
+      const key = l.d === 'Calle' ? `${l.s}|${Math.round(l.lat * 100)}|${Math.round(l.lng * 100)}` : `${el.type}${el.id}`;
+      if (vistos.has(key)) continue; vistos.add(key); lugares.push(l);
+    }
+    progreso('Guardando…', 0.9);
     if (existente) await dbBorrarZona(id);
     if (lugares.length) await dbAddMany('lugares', lugares);
-    await dbPut('zonas', { id, nombre, bbox: bb, fecha: Date.now(), tiles: lista, zMax, bytes: r.bytes, lugares: lugares.length });
+    await dbPut('zonas', { id, nombre, bbox: bb, fecha: Date.now(), lugares: lugares.length });
     lugaresCache = null;
-    toast(`Zona "${nombre}" lista ✅${r.fallas ? ` (${r.fallas} imágenes fallaron, tocá Actualizar)` : ''}`, 4000);
+    toast(`Zona "${nombre}" lista ✅ (${lugares.length} calles y lugares)`, 4000);
   } catch (e) {
-    toast('Error descargando la zona: ' + e.message, 4000);
+    toast('No pude descargar la zona (el servidor puede estar ocupado). Probá en un rato.', 4000);
   } finally {
     descargando = false;
     $('progreso').classList.add('oculto');
@@ -646,18 +592,13 @@ $('btnDescargarZona').onclick = () => descargarZona(null);
 
 async function borrarZona(z) {
   if (!confirm(`¿Borrar la zona "${z.nombre}"?`)) return;
-  // Solo borramos imágenes que no usen otras zonas
-  const otras = new Set();
-  (await dbGetAll('zonas')).filter(x => x.id !== z.id).forEach(x => x.tiles.forEach(u => otras.add(u)));
-  const cache = await caches.open(TILE_CACHE);
-  await Promise.all(z.tiles.filter(u => !otras.has(u)).map(u => cache.delete(u)));
   await dbBorrarZona(z.id); lugaresCache = null;
   toast('Zona borrada'); mostrarZonas();
 }
 $('btnBorrarTodo').onclick = async () => {
-  if (!confirm('¿Borrar todos los mapas y zonas guardados? (los favoritos no se borran)')) return;
+  if (!confirm('¿Borrar todas las zonas y el mapa guardado en caché? (los favoritos no se borran)')) return;
   await caches.delete(TILE_CACHE); await dbBorrarTodo(); lugaresCache = null;
-  toast('Mapas guardados borrados'); mostrarZonas();
+  toast('Datos guardados borrados'); mostrarZonas();
 };
 
 // ---------- Estado de red ----------

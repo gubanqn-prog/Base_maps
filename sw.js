@@ -1,5 +1,5 @@
 // Service worker: guarda la app y los mapas para usar sin internet
-const APP = 'mimapa-app-v2';
+const APP = 'mimapa-app-v3';
 const TILES = 'mimapa-tiles-v1';
 const ARCHIVOS = [
   './', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png',
@@ -23,15 +23,26 @@ self.addEventListener('fetch', e => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET') return;
 
-  // Mapas: primero caché, si no hay, red y se guarda
+  // Mapas: solo se guardan las imágenes que ya viste (permitido por la política de OSM).
+  // Se reusan hasta 7 días; después se piden de nuevo. Sin internet se muestra lo que haya.
   if (url.hostname === 'tile.openstreetmap.org') {
-    e.respondWith(caches.open(TILES).then(async c => {
+    e.respondWith((async () => {
+      const c = await caches.open(TILES);
       const hit = await c.match(e.request.url);
-      if (hit) return hit;
-      const r = await fetch(e.request.url, { mode: 'cors' });
-      if (r.ok) c.put(e.request.url, r.clone());
-      return r;
-    }).catch(() => new Response('', { status: 504 })));
+      const edad = hit ? Date.now() - Number(hit.headers.get('x-guardado') || 0) : Infinity;
+      if (hit && edad < 7 * 864e5) return hit;
+      try {
+        const r = await fetch(e.request.url, { mode: 'cors' });
+        if (r.ok) {
+          const h = new Headers(r.headers); h.set('x-guardado', String(Date.now()));
+          const copia = new Response(await r.clone().blob(), { status: r.status, headers: h });
+          c.put(e.request.url, copia);
+        }
+        return r;
+      } catch (err) {
+        return hit || new Response('', { status: 504 });
+      }
+    })());
     return;
   }
 
