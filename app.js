@@ -94,10 +94,21 @@ function distASegmento(p, a, b) { // proyección local en metros
   let t = L2 ? -(ax * dx + ay * dy) / L2 : 0; t = Math.max(0, Math.min(1, t));
   return Math.hypot(ax + t * dx, ay + t * dy);
 }
-function distARuta(p) {
-  let min = Infinity; const c = ruta.coords;
-  for (let i = 0; i < c.length - 1; i++) min = Math.min(min, distASegmento(p, c[i], c[i + 1]));
-  return min;
+function acumulados(c) { const cum = [0]; for (let i = 1; i < c.length; i++) cum.push(cum[i - 1] + dist(c[i - 1], c[i])); return cum; }
+// Devuelve {d: metros fuera de la ruta, along: metros desde el inicio de la ruta}
+function proyectar(p) {
+  const c = ruta.coords, cum = ruta.cum || (ruta.cum = acumulados(c));
+  const r = Math.PI / 180, k = Math.cos(p[0] * r) * 111320, kl = 110540;
+  let best = { d: Infinity, along: 0 };
+  for (let i = 0; i < c.length - 1; i++) {
+    const ax = (c[i][1] - p[1]) * k, ay = (c[i][0] - p[0]) * kl;
+    const bx = (c[i + 1][1] - p[1]) * k, by = (c[i + 1][0] - p[0]) * kl;
+    const dx = bx - ax, dy = by - ay, L2 = dx * dx + dy * dy;
+    let t = L2 ? -(ax * dx + ay * dy) / L2 : 0; t = Math.max(0, Math.min(1, t));
+    const d = Math.hypot(ax + t * dx, ay + t * dy);
+    if (d < best.d) best = { d, along: cum[i] + t * (cum[i + 1] - cum[i]) };
+  }
+  return best;
 }
 function refPos() { const c = miPos || map.getCenter(); return [c.lat, c.lng]; }
 
@@ -150,9 +161,20 @@ function iniciarGPS() {
     enableHighAccuracy: true, maximumAge: 2000, timeout: 20000,
   });
 }
+let ultimaLect = null;   // {lat,lng,t} para calcular velocidad
+let velocidad = 0;       // m/s, suavizada
+let recorrido = 0;       // metros recorridos desde que arrancó la navegación
 function onPos(p) {
   const primera = !miPos;
-  miPos = L.latLng(p.coords.latitude, p.coords.longitude);
+  const ahora = [p.coords.latitude, p.coords.longitude], t = p.timestamp || Date.now();
+  if (ultimaLect && p.coords.accuracy < 50) {
+    const d = dist([ultimaLect.lat, ultimaLect.lng], ahora), dt = (t - ultimaLect.t) / 1000;
+    const v = (p.coords.speed != null && !isNaN(p.coords.speed)) ? p.coords.speed : (dt > 0 ? d / dt : 0);
+    velocidad = v < 0.5 ? 0 : velocidad * 0.5 + v * 0.5;
+    if (navegando && d > 3 && d < 500) recorrido += d;  // ignora ruido y saltos del GPS
+  }
+  if (p.coords.accuracy < 50) ultimaLect = { lat: ahora[0], lng: ahora[1], t };
+  miPos = L.latLng(ahora[0], ahora[1]);
   precision = p.coords.accuracy;
   yoMarker.setLatLng(miPos).addTo(map);
   precCirc.setLatLng(miPos).setRadius(precision).addTo(map);
@@ -394,7 +416,7 @@ document.querySelectorAll('.modo').forEach(b => {
 async function calcularRuta(silencioso = false) {
   if (!destino) return;
   if (!miPos) { toast('Todavía no tengo tu ubicación'); return; }
-  if (!navigator.onLine) { toast('Sin internet no puedo calcular rutas nuevas'); return; }
+  if (!navigator.onLine) { ofrecerOtraApp('Sin internet no puedo calcular rutas nuevas.'); return; }
   const o = miPos, d = destino.latlng;
   const url = `${ROUTERS[modo]}${o.lng},${o.lat};${d.lng},${d.lat}?overview=full&geometries=geojson&steps=true`;
   if (!silencioso) toast('Calculando ruta…');
@@ -413,6 +435,7 @@ async function calcularRuta(silencioso = false) {
 }
 
 function dibujarRuta(encuadrar) {
+  ruta.cum = acumulados(ruta.coords);
   if (lineaRuta) lineaRuta.remove();
   lineaRuta = L.polyline(ruta.coords, { color: '#1565c0', weight: 7, opacity: .8 }).addTo(map);
   if (encuadrar) map.fitBounds(lineaRuta.getBounds(), { padding: [40, 160] });
@@ -435,7 +458,8 @@ function locStep(i) { const l = ruta.steps[i].maneuver.location; return [l[1], l
 
 function iniciarNav() {
   if (!ruta) return;
-  navegando = true; seguir = true; paso = 1; avisado = {}; fueraCount = 0;
+  navegando = true; seguir = true; paso = 1; avisado = {}; fueraCount = 0; recorrido = 0;
+  $('stats').classList.remove('oculto'); $('resumen').classList.add('oculto');
   cerrarResultados();
   $('top').classList.add('oculto'); $('banner').classList.remove('oculto');
   $('btnNavegar').textContent = '⏸ Pausar';
@@ -446,6 +470,7 @@ function iniciarNav() {
 }
 function pararNav() {
   navegando = false;
+  $('stats').classList.add('oculto'); $('resumen').classList.remove('oculto');
   $('top').classList.remove('oculto'); $('banner').classList.add('oculto');
   $('btnNavegar').textContent = '▶ Iniciar';
   if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
@@ -473,15 +498,55 @@ function actualizarNav() {
   else if (d <= cfg.lejos && d > cfg.cerca * 2 && !a.lejos) { a.lejos = true; hablar(`En ${fmtDist(d)}, ${txt.charAt(0).toLowerCase() + txt.slice(1)}`); }
 
   // Desvío: recalcular si estamos lejos de la ruta varias lecturas seguidas
-  if ((precision || 0) < 40 && distARuta(p) > DESVIO_M) fueraCount++; else fueraCount = 0;
+  const pr = proyectar(p);
+  actualizarStats(pr.along);
+  if ((precision || 0) < 40 && pr.d > DESVIO_M) fueraCount++; else fueraCount = 0;
   if (fueraCount >= 3 && !recalculando) {
     fueraCount = 0;
     if (navigator.onLine) {
       recalculando = true; hablar('Recalculando');
       calcularRuta(true).then(() => { paso = 1; avisado = {}; }).finally(() => { recalculando = false; });
-    } else toast('Te saliste de la ruta y no hay internet para recalcular');
+    } else ofrecerOtraApp('Te saliste de la ruta y no hay internet para recalcular.');
   }
 }
+
+// ---------- Velocidad, llegada, recorridos y faltantes ----------
+function actualizarStats(along) {
+  const falta = Math.max(0, ruta.distance - along);
+  // tiempo que falta: el estimado por la ruta, proporcional a lo que queda
+  const seg = ruta.distance ? ruta.duration * falta / ruta.distance : 0;
+  const llegada = new Date(Date.now() + seg * 1000);
+  $('stVel').textContent = Math.round(velocidad * 3.6);
+  $('stEta').textContent = llegada.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' });
+  $('stEtaSub').textContent = 'en ' + fmtTiempo(seg);
+  $('stRec').textContent = (recorrido / 1000).toFixed(1);
+  $('stFal').textContent = (falta / 1000).toFixed(1);
+}
+
+// ---------- Seguir en otra app (Organic Maps / OsmAnd) ----------
+const TIPO_OM = { car: 'vehicle', bike: 'bicycle', foot: 'pedestrian' };
+function abrirOrganic() {
+  if (!destino) return;
+  const d = destino.latlng, o = miPos;
+  const q = 'v=1' + (o ? `&sll=${o.lat},${o.lng}&saddr=${encodeURIComponent('Mi ubicación')}` : '') +
+    `&dll=${d.lat},${d.lng}&daddr=${encodeURIComponent(destino.nombre)}&type=${TIPO_OM[modo]}`;
+  const fallback = encodeURIComponent('https://play.google.com/store/apps/details?id=app.organicmaps');
+  location.href = `intent://route?${q}#Intent;scheme=om;package=app.organicmaps;S.browser_fallback_url=${fallback};end`;
+}
+function abrirOtra() {
+  if (!destino) return;
+  const d = destino.latlng;
+  location.href = `geo:${d.lat},${d.lng}?q=${d.lat},${d.lng}(${encodeURIComponent(destino.nombre)})`;
+}
+function ofrecerOtraApp(motivo) {
+  $('otraTxt').textContent = motivo + ' ¿Seguís con una app de mapas offline?';
+  $('otraApp').classList.remove('oculto');
+  hablar(motivo);
+}
+$('btnOtra').onclick = () => { $('otraTxt').textContent = 'Abrir el destino en otra app:'; $('otraApp').classList.remove('oculto'); };
+$('btnOM').onclick = () => { $('otraApp').classList.add('oculto'); abrirOrganic(); };
+$('btnGeo').onclick = () => { $('otraApp').classList.add('oculto'); abrirOtra(); };
+$('btnOtraCerrar').onclick = () => $('otraApp').classList.add('oculto');
 
 async function pedirWakeLock() {
   try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}

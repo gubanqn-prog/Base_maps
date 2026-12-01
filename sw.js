@@ -1,5 +1,5 @@
 // Service worker: guarda la app y los mapas para usar sin internet
-const APP = 'mimapa-app-v3';
+const APP = 'mimapa-app-v4';
 const TILES = 'mimapa-tiles-v1';
 const ARCHIVOS = [
   './', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png',

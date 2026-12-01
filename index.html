@@ -42,11 +42,18 @@
   <!-- Panel inferior de ruta -->
   <div id="panel" class="oculto">
     <div id="resumen"></div>
+    <div id="stats" class="oculto">
+      <div><b id="stVel">0</b><small>km/h</small></div>
+      <div><b id="stEta">--:--</b><small id="stEtaSub">llegada</small></div>
+      <div><b id="stRec">0.0</b><small>km hechos</small></div>
+      <div><b id="stFal">0.0</b><small>km faltan</small></div>
+    </div>
     <div class="row">
       <button id="btnNavegar" class="primario">▶ Iniciar</button>
       <button id="btnPasos">☰</button>
       <button id="btnFav" title="Guardar en favoritos">☆</button>
       <button id="btnVoz">🔊</button>
+      <button id="btnOtra" title="Abrir en otra app">↗</button>
       <button id="btnCancelar">✕</button>
     </div>
     <ol id="pasos" class="oculto"></ol>
@@ -60,6 +67,14 @@
     <div id="progreso" class="oculto"><div id="barra"></div><span id="progTxt"></span></div>
     <div id="listaZonas"></div>
     <button id="btnBorrarTodo" class="ancho peligro">Borrar todo lo guardado</button>
+  </div>
+
+  <!-- Seguir en otra app -->
+  <div id="otraApp" class="hoja oculto">
+    <div class="cab"><b>Seguir en otra app</b><button id="btnOtraCerrar">✕</button></div>
+    <p id="otraTxt"></p>
+    <button id="btnOM" class="primario ancho">Organic Maps (ruta lista)</button>
+    <button id="btnGeo" class="ancho">Elegir otra app (OsmAnd, etc.)</button>
   </div>
 
   <div id="toast" class="oculto"></div>

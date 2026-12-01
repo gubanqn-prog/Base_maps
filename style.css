@@ -57,3 +57,11 @@ body.con-panel #fabs { bottom: 150px; }
 .zona .info { font-size: 13px; color: #666; margin: 4px 0 8px; }
 .zona .row button { flex: 1; font-size: 14px; padding: 8px; box-shadow: none; background: #eef3fb; }
 .zona .row button.peligro { background: #fdecea; }
+
+/* Estadísticas de navegación */
+#stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; margin-bottom: 10px; text-align: center; }
+#stats div { background: #f3f6fb; border-radius: 10px; padding: 6px 2px; }
+#stats b { display: block; font-size: 22px; }
+#stats small { font-size: 11px; color: #666; }
+#otraApp { z-index: 1600; }
+#otraApp p { font-size: 15px; }
