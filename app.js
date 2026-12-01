@@ -4,11 +4,34 @@
 const TILE_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
 const TILE_CACHE = 'mimapa-tiles-v1';
 const OVERPASS = 'https://overpass-api.de/api/interpreter';
-const ROUTERS = {
-  car:  'https://routing.openstreetmap.de/routed-car/route/v1/driving/',
-  bike: 'https://routing.openstreetmap.de/routed-bike/route/v1/driving/',
-  foot: 'https://routing.openstreetmap.de/routed-foot/route/v1/driving/',
+// Ruteo con Valhalla (servidor público de FOSSGIS, el mismo que usa openstreetmap.org)
+const VALHALLA = 'https://valhalla1.openstreetmap.de/route?json=';
+const COSTING = { car: 'auto', bike: 'bicycle', foot: 'pedestrian' };
+// Tipos de maniobra de Valhalla → [tipo, giro] usados por las indicaciones
+const TIPOS_VH = {
+  1: ['depart', ''], 2: ['depart', ''], 3: ['depart', ''], 4: ['arrive', ''], 5: ['arrive', ''], 6: ['arrive', ''],
+  7: ['continue', 'straight'], 8: ['continue', 'straight'], 9: ['turn', 'slight right'], 10: ['turn', 'right'],
+  11: ['turn', 'sharp right'], 12: ['turn', 'uturn'], 13: ['turn', 'uturn'], 14: ['turn', 'sharp left'],
+  15: ['turn', 'left'], 16: ['turn', 'slight left'], 17: ['continue', 'straight'], 18: ['on ramp', 'right'],
+  19: ['on ramp', 'left'], 20: ['off ramp', 'right'], 21: ['off ramp', 'left'], 22: ['continue', 'straight'],
+  23: ['fork', 'slight right'], 24: ['fork', 'slight left'], 25: ['merge', ''], 26: ['roundabout', ''],
+  27: ['exit roundabout', ''], 28: ['ferry', ''], 29: ['ferry exit', ''],
 };
+// Opciones para evitar (se guardan en el celular)
+let evitar = (() => { try { return JSON.parse(localStorage.getItem('evitar')) || {}; } catch (e) { return {}; } })();
+function opcionesCosto() {
+  const o = {};
+  if (modo === 'car') {
+    if (evitar.peajes) { o.use_tolls = 0; o.exclude_tolls = true; }
+    if (evitar.autopistas) { o.use_highways = 0; o.exclude_highways = true; }
+    if (evitar.ripio) o.exclude_unpaved = true;
+    if (evitar.ferry) { o.use_ferry = 0; o.exclude_ferries = true; }
+  } else {
+    if (evitar.ripio) { o.exclude_unpaved = true; if (modo === 'bike') o.avoid_bad_surfaces = 1; }
+    if (evitar.ferry) { o.use_ferry = 0; o.exclude_ferries = true; }
+  }
+  return o;
+}
 // Distancias (m) para avisar por voz según el modo
 const AVISOS = {
   car:  { lejos: 400, cerca: 60, llegada: 30 },
@@ -66,6 +89,8 @@ const capaResultados = L.layerGroup().addTo(map);
 let capaZonas = null;
 let destMarker = null;
 let lineaRuta = null;
+let alternativas = [];   // rutas posibles; ruta = la elegida
+const capaAlt = L.layerGroup().addTo(map);
 
 map.on('dragstart', () => { seguir = false; });
 map.on('click', () => { if (!navegando) cerrarResultados(); });
@@ -150,7 +175,9 @@ function indicacion(step) {
     case 'new name': case 'continue':
       if (!mod || mod === 'straight') return `Seguí derecho${por}`;
       return (GIROS[mod] || 'Seguí') + por;
-    default: return (GIROS[mod] || 'Seguí') + por;
+    case 'ferry': return `Tomá el ferry${por}`;
+    case 'ferry exit': return `Bajá del ferry${por}`;
+    default: return GIROS[mod] ? GIROS[mod] + por : (step.instruccion || 'Seguí' + por);
   }
 }
 
@@ -412,35 +439,117 @@ document.querySelectorAll('.modo').forEach(b => {
   };
 });
 
+// ---------- Evitar peajes, autopistas, ripio, ferry ----------
+document.querySelectorAll('.ev').forEach(b => {
+  b.classList.toggle('activo', !!evitar[b.dataset.ev]);
+  b.onclick = () => {
+    evitar[b.dataset.ev] = !evitar[b.dataset.ev];
+    localStorage.setItem('evitar', JSON.stringify(evitar));
+    b.classList.toggle('activo', evitar[b.dataset.ev]);
+    if (destino && !navegando) calcularRuta();
+  };
+});
+
 // ---------- Ruteo (OSRM) ----------
 async function calcularRuta(silencioso = false) {
   if (!destino) return;
   if (!miPos) { toast('Todavía no tengo tu ubicación'); return; }
   if (!navigator.onLine) { ofrecerOtraApp('Sin internet no puedo calcular rutas nuevas.'); return; }
   const o = miPos, d = destino.latlng;
-  const url = `${ROUTERS[modo]}${o.lng},${o.lat};${d.lng},${d.lat}?overview=full&geometries=geojson&steps=true`;
-  if (!silencioso) toast('Calculando ruta…');
+  const pedido = {
+    locations: [{ lat: o.lat, lon: o.lng }, { lat: d.lat, lon: d.lng }],
+    costing: COSTING[modo], costing_options: { [COSTING[modo]]: opcionesCosto() },
+    language: 'es-ES', units: 'kilometers',
+    alternates: silencioso ? 0 : 2,   // al recalcular en marcha, solo la mejor
+  };
+  if (!silencioso) toast('Calculando rutas…');
   try {
-    const r = await fetch(url); const data = await r.json();
-    if (data.code !== 'Ok' || !data.routes.length) throw new Error(data.message || 'sin ruta');
-    const rt = data.routes[0];
-    ruta = {
-      coords: rt.geometry.coordinates.map(c => [c[1], c[0]]),
-      steps: rt.legs[0].steps,
-      distance: rt.distance, duration: rt.duration, modo, destino: { lat: d.lat, lng: d.lng, nombre: destino.nombre },
-    };
-    localStorage.setItem('ultimaRuta', JSON.stringify(ruta));
-    dibujarRuta(!silencioso);
-  } catch (e) { toast('No pude calcular la ruta: ' + e.message); }
+    const r = await fetch(VALHALLA + encodeURIComponent(JSON.stringify(pedido)));
+    const data = await r.json();
+    if (!data.trip) {
+      const evita = Object.values(evitar).some(Boolean);
+      throw new Error(evita ? 'no hay ruta con esas opciones (probá sacar alguna en ⚙️)' : (data.error || 'sin ruta'));
+    }
+    const viajes = [data.trip].concat((data.alternates || []).map(a => a.trip || a).filter(t => t && t.legs));
+    alternativas = viajes.map(t => armarRuta(t, d));
+    elegirRuta(0, !silencioso);
+  } catch (e) { toast('No pude calcular la ruta: ' + e.message, 4000); }
+}
+
+// Convierte la respuesta de Valhalla al formato que usa la navegación
+function armarRuta(trip, d) {
+  const coords = [], steps = [];
+  trip.legs.forEach(leg => {
+    const base = coords.length, pts = decodificar(leg.shape);
+    pts.forEach(p => coords.push(p));
+    leg.maneuvers.forEach(m => {
+      const [tipo, mod] = TIPOS_VH[m.type] || ['otro', ''];
+      const ll = pts[m.begin_shape_index] || pts[0];
+      steps.push({
+        name: (m.street_names || [])[0] || '', distance: (m.length || 0) * 1000, instruccion: m.instruction,
+        maneuver: { type: tipo, modifier: mod, exit: m.roundabout_exit_count, location: [ll[1], ll[0]] },
+      });
+    });
+  });
+  const s = trip.summary || {};
+  return {
+    coords, steps, distance: (s.length || 0) * 1000, duration: s.time || 0, modo,
+    peaje: !!s.has_toll, autopista: !!s.has_highway, ferry: !!s.has_ferry,
+    destino: { lat: d.lat, lng: d.lng, nombre: destino.nombre },
+  };
+}
+
+// Polyline con 6 decimales (formato de Valhalla) → [[lat,lng], ...]
+function decodificar(str) {
+  const out = []; let i = 0, lat = 0, lng = 0;
+  while (i < str.length) {
+    for (const k of [0, 1]) {
+      let res = 0, sh = 0, b;
+      do { b = str.charCodeAt(i++) - 63; res |= (b & 0x1f) << sh; sh += 5; } while (b >= 0x20);
+      const v = (res & 1) ? ~(res >> 1) : (res >> 1);
+      if (k === 0) lat += v; else lng += v;
+    }
+    out.push([lat / 1e6, lng / 1e6]);
+  }
+  return out;
+}
+
+function elegirRuta(i, encuadrar) {
+  ruta = alternativas[i];
+  localStorage.setItem('ultimaRuta', JSON.stringify(ruta));
+  dibujarRuta(encuadrar);
+}
+
+function etiquetas(r) {
+  return [r.peaje ? '💰 peaje' : 'sin peaje', r.autopista ? '🛣 autopista' : '', r.ferry ? '⛴ ferry' : ''].filter(Boolean).join(' · ');
 }
 
 function dibujarRuta(encuadrar) {
   ruta.cum = acumulados(ruta.coords);
   if (lineaRuta) lineaRuta.remove();
-  lineaRuta = L.polyline(ruta.coords, { color: '#1565c0', weight: 7, opacity: .8 }).addTo(map);
-  if (encuadrar) map.fitBounds(lineaRuta.getBounds(), { padding: [40, 160] });
-  $('resumen').innerHTML = `<b>${fmtDist(ruta.distance)}</b> · ${fmtTiempo(ruta.duration)} → `;
-  $('resumen').appendChild(document.createTextNode(destino.nombre));
+  capaAlt.clearLayers();
+  // alternativas en gris, tocables
+  alternativas.forEach((r, i) => {
+    if (r === ruta) return;
+    L.polyline(r.coords, { color: '#757575', weight: 6, opacity: .6 }).on('click', () => elegirRuta(i, false)).addTo(capaAlt);
+  });
+  lineaRuta = L.polyline(ruta.coords, { color: '#1565c0', weight: 7, opacity: .9 }).addTo(map);
+  if (encuadrar) {
+    const b = lineaRuta.getBounds(); alternativas.forEach(r => b.extend(L.latLngBounds(r.coords)));
+    map.fitBounds(b, { padding: [40, 200] });
+  }
+  // tarjetas para elegir ruta
+  const res = $('resumen'); res.innerHTML = '';
+  const dest = document.createElement('div'); dest.className = 'destino'; dest.textContent = '→ ' + destino.nombre; res.appendChild(dest);
+  (alternativas.length ? alternativas : [ruta]).forEach((r, i) => {
+    const c = document.createElement('div'); c.className = 'opRuta' + (r === ruta ? ' sel' : '');
+    c.innerHTML = '<b></b> · <span class="t"></span><div class="tags"></div>';
+    c.querySelector('b').textContent = fmtTiempo(r.duration);
+    c.querySelector('.t').textContent = fmtDist(r.distance) + (alternativas.length > 1 ? `  (ruta ${i + 1})` : '');
+    c.querySelector('.tags').textContent = etiquetas(r);
+    c.onclick = () => { if (r !== ruta) elegirRuta(i, false); };
+    res.appendChild(c);
+  });
   const ol = $('pasos'); ol.innerHTML = '';
   ruta.steps.forEach((s, i) => {
     const li = document.createElement('li'); li.id = 'p' + i;
@@ -558,7 +667,7 @@ $('btnPasos').onclick = () => $('pasos').classList.toggle('oculto');
 $('btnVoz').onclick = () => { vozOn = !vozOn; localStorage.setItem('voz', vozOn ? '1' : '0'); $('btnVoz').textContent = vozOn ? '🔊' : '🔇'; if (vozOn) hablar('Voz activada'); };
 $('btnCancelar').onclick = () => {
   pararNav(); ruta = null; destino = null; localStorage.removeItem('ultimaRuta');
-  if (lineaRuta) lineaRuta.remove(); if (destMarker) destMarker.remove();
+  if (lineaRuta) lineaRuta.remove(); if (destMarker) destMarker.remove(); capaAlt.clearLayers(); alternativas = [];
   $('panel').classList.add('oculto'); document.body.classList.remove('con-panel');
 };
 

@@ -1,6 +1,8 @@
 # Mi Mapa
 
-Web app con OpenStreetMap: tu ubicación, búsqueda, rutas (auto/bici/a pie) y navegación por voz.
+Web app con OpenStreetMap: tu ubicación, búsqueda, rutas alternativas (auto/bici/a pie, evitando peajes, autopistas, ripio o ferry) y navegación por voz.
+
+Rutas: servidor público Valhalla de FOSSGIS (valhalla1.openstreetmap.de).
 
 ## Sin internet
 - Con 🗺️ guardás las calles y lugares de una zona para buscar sin señal.

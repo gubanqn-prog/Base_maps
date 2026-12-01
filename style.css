@@ -65,3 +65,15 @@ body.con-panel #fabs { bottom: 150px; }
 #stats small { font-size: 11px; color: #666; }
 #otraApp { z-index: 1600; }
 #otraApp p { font-size: 15px; }
+
+/* Evitar */
+.evitar { margin-top: 6px; align-items: center; flex-wrap: wrap; }
+.evitar span { font-size: 12px; background: rgba(255,255,255,.85); padding: 3px 6px; border-radius: 6px; }
+.ev { font-size: 12px; padding: 6px 8px; border-radius: 14px; }
+.ev.activo { background: #c62828; color: #fff; text-decoration: line-through; }
+
+/* Rutas alternativas */
+#resumen .destino { font-size: 14px; color: #555; margin-bottom: 6px; }
+.opRuta { border: 2px solid #e0e0e0; border-radius: 10px; padding: 8px 10px; margin-bottom: 6px; font-size: 15px; }
+.opRuta.sel { border-color: #1565c0; background: #eef3fb; }
+.opRuta .tags { font-size: 12px; color: #666; margin-top: 2px; }
